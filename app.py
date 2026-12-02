@@ -4,6 +4,11 @@
 One poller thread calls Deye /device/latest every POLL_SECONDS and keeps a
 single snapshot in memory. HTTP clients only ever read that snapshot, so
 client traffic never reaches Deye Cloud.
+
+Endpoints (all need header X-API-Key, except /healthz):
+  /api/display  small fixed payload for the ESP32 display (do not change its shape)
+  /api/live     readable summary: power now, battery, today/lifetime totals
+  /api/raw      every value Deye returned, with units
 """
 import hmac
 import json
@@ -102,28 +107,69 @@ class Session:
         return res
 
 
+def to_number(value):
+    """Deye sends numbers as strings ("13", "52.71"); keep text values (e.g. "Pull-in") as text."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return value
+    return int(f) if f.is_integer() else f
+
+
 def parse(res):
     device = res["deviceDataList"][0]
-    values = {d.get("key"): d.get("value") for d in device.get("dataList") or []}
+    raw = {d["key"]: {"value": to_number(d.get("value")), "unit": d.get("unit") or ""}
+           for d in device.get("dataList") or [] if d.get("key")}
 
-    def num(key):
-        try:
-            return float(values[key])
-        except (KeyError, TypeError, ValueError):
-            return None
+    def num(*keys):
+        """First key that has a numeric value."""
+        for key in keys:
+            value = raw.get(key, {}).get("value")
+            if isinstance(value, (int, float)):
+                return value
+        return None
 
-    soc = num("SOC")
+    soc = num("SOC", "BMSSOC")
     if soc is None:
         raise DeyeError("SOC missing in device/latest response")
-    today = num("PVDailyPowerGenerationActive")
-    if today is None:
-        today = num("DailyActiveProduction")
+    today = num("PVDailyPowerGenerationActive", "DailyActiveProduction")
     volts, hz = num("GridVoltageL1L2"), num("GridFrequency")
-    return {
+    grid = None if volts is None or hz is None else (volts > 150 and hz > 45)
+
+    live = {
         "soc": round(soc),
-        "today_kwh": None if today is None else round(today, 1),
-        "grid": None if volts is None or hz is None else (volts > 150 and hz > 45),
+        "battery_w": num("BatteryPower"),            # Deye sign: + discharging, - charging
+        "battery_v": num("BatteryVoltage"),
+        "battery_temp_c": num("BMSTemperature", "Temperature- Battery"),
+        "solar_w": num("TotalDCInputPower"),
+        "load_w": num("TotalConsumptionPower", "UPSLoadPower"),
+        "grid_w": num("TotalGridPower"),             # + buying from grid, - selling
+        "grid": grid,
+        "inverter_temp_c": num("DC Temperature"),
+        "today": {
+            "solar_kwh": None if today is None else round(today, 1),
+            "load_kwh": num("DailyConsumption"),
+            "bought_kwh": num("DailyEnergyPurchased"),
+            "sold_kwh": num("DailyGridFeedIn"),
+            "charged_kwh": num("DailyChargingEnergy"),
+            "discharged_kwh": num("DailyDischargingEnergy"),
+        },
+        "total": {
+            "solar_kwh": num("PVCumulativePowerGenerationActive", "TotalActiveProduction"),
+            "load_kwh": num("CumulativeConsumption"),
+            "bought_kwh": num("CumulativeEnergyPurchased"),
+            "sold_kwh": num("CumulativeGridFeedIn"),
+            "charged_kwh": num("TotalChargeEnergy"),
+            "discharged_kwh": num("TotalDischargeEnergy"),
+        },
+    }
+    return {
+        "soc": live["soc"],
+        "today_kwh": live["today"]["solar_kwh"],
+        "grid": grid,
         "collection_time": int(float(device.get("collectionTime") or time.time())),
+        "live": live,
+        "raw": raw,
     }
 
 
@@ -164,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == "/healthz":
             return self.send_json(200, {"ok": snapshot is not None, "last_ok": last_ok})
-        if path != "/api/display":
+        if path not in ("/api/display", "/api/live", "/api/raw"):
             return self.send_json(404, {"error": "not found"})
         if not hmac.compare_digest(self.headers.get("X-API-Key", "").encode(), API_KEY):
             return self.send_json(401, {"error": "unauthorized"})
@@ -173,13 +219,14 @@ class Handler(BaseHTTPRequestHandler):
         if snap is None:
             return self.send_json(503, {"error": "no data yet"})
         age = max(0, int(time.time()) - snap["collection_time"])
-        self.send_json(200, {
-            "soc": snap["soc"],
-            "today_kwh": snap["today_kwh"],
-            "grid": snap["grid"],
-            "age_s": age,
-            "stale": age > STALE_SECONDS,
-        }, cache="private, max-age=60")
+        fresh = {"age_s": age, "stale": age > STALE_SECONDS}
+        if path == "/api/display":      # ESP32 - keep this shape unchanged
+            body = {"soc": snap["soc"], "today_kwh": snap["today_kwh"], "grid": snap["grid"], **fresh}
+        elif path == "/api/live":
+            body = {**snap["live"], **fresh}
+        else:
+            body = {"collection_time": snap["collection_time"], **fresh, "data": snap["raw"]}
+        self.send_json(200, body, cache="private, max-age=60")
 
     def not_allowed(self):
         self.send_json(405, {"error": "method not allowed"})
